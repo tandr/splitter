@@ -1,9 +1,12 @@
+// Modifications copyright (c) 2026 SecuSolutions Ltd.
+
 package splitter
 
 import (
 	"fmt"
-	"github.com/stretchr/testify/require"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestNewSplitter(t *testing.T) {
@@ -28,7 +31,7 @@ func TestNewSplitter(t *testing.T) {
 	require.NotNil(t, rs)
 	require.Equal(t, '/', rs.separator)
 	require.Equal(t, 1, len(rs.enclosures))
-	require.Equal(t, *enc, rs.enclosures[0])
+	require.Equal(t, *enc, rs.enclosures[0].Enclosure)
 }
 
 func TestNewSplitter_Errors(t *testing.T) {

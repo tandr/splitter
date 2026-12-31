@@ -1,10 +1,13 @@
+// Modifications copyright (c) 2026 SecuSolutions Ltd.
+
 package splitter
 
 import (
 	"errors"
 	"fmt"
-	"github.com/stretchr/testify/require"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestWrappedSplittingError(t *testing.T) {
@@ -29,7 +32,6 @@ func TestWrappedAsSplittingError(t *testing.T) {
 	sErr = asSplittingError(err, 0)
 	require.NoError(t, sErr)
 	require.Nil(t, sErr)
-
 }
 
 func TestNewSplittingError(t *testing.T) {
@@ -60,7 +62,7 @@ func TestNewOptionFailError(t *testing.T) {
 	require.Equal(t, 16, sErr.Position())
 
 	subPart := &subPart{
-		enc:      *Parenthesis,
+		enc:      &splitterEnclosure{Enclosure: *Parenthesis},
 		openPos:  5,
 		closePos: 10,
 	}
@@ -129,8 +131,7 @@ func TestSplitAlwaysReturnsSplittingError(t *testing.T) {
 	require.Equal(t, 0, sErr.Position())
 }
 
-type errorOption struct {
-}
+type errorOption struct{}
 
 func (o *errorOption) Apply(s string, pos int, totalLen int, captured int, skipped int, isLast bool, subParts ...SubPart) (string, bool, error) {
 	return s, false, errors.New("error option")

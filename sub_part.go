@@ -1,6 +1,11 @@
+// Modifications copyright (c) 2026 SecuSolutions Ltd.
+
 package splitter
 
-import "strings"
+import (
+	"strings"
+	"unicode/utf8"
+)
 
 // SubPartType denotes the type of the SubPart (as returned from SubPart.Type)
 type SubPartType int
@@ -49,10 +54,13 @@ type SubPart interface {
 }
 
 type subPart struct {
-	enc      Enclosure
+	enc      *splitterEnclosure
+	encCopy  *Enclosure
+	input    string
+	start    int
+	end      int
 	openPos  int
 	closePos int
-	ctx      *splitterContext
 	fixed    bool
 }
 
@@ -65,11 +73,11 @@ func (s *subPart) EndPos() int {
 }
 
 func (s *subPart) IsQuote() bool {
-	return s.enc.IsQuote
+	return s.enclosure().IsQuote
 }
 
 func (s *subPart) IsBrackets() bool {
-	return !s.fixed && !s.enc.IsQuote
+	return !s.fixed && !s.enclosure().IsQuote
 }
 
 func (s *subPart) IsFixed() bool {
@@ -79,39 +87,49 @@ func (s *subPart) IsFixed() bool {
 func (s *subPart) Type() SubPartType {
 	if s.fixed {
 		return Fixed
-	} else if !s.enc.IsQuote {
+	} else if !s.enclosure().IsQuote {
 		return Brackets
 	}
 	return Quotes
 }
 
 func (s *subPart) Escapable() bool {
-	return s.enc.isEscapable()
+	return s.enclosure().isEscapable()
 }
 
 func (s *subPart) StartRune() rune {
-	return s.enc.Start
+	return s.enclosure().Start
 }
 
 func (s *subPart) EndRune() rune {
-	return s.enc.End
+	return s.enclosure().End
 }
 
 func (s *subPart) EscapeRune() rune {
-	return s.enc.Escape
+	return s.enclosure().Escape
 }
 
 func (s *subPart) UnEscaped() string {
-	if s.fixed || !s.enc.IsQuote {
-		return string(s.ctx.runes[s.openPos : s.closePos+1])
-	} else if !s.enc.isEscapable() {
-		return string(s.ctx.runes[s.openPos+1 : s.closePos])
+	enc := s.enclosure()
+	if s.fixed || !enc.IsQuote {
+		return s.String()
 	}
-	return strings.ReplaceAll(string(s.ctx.runes[s.openPos+1:s.closePos]), string([]rune{s.enc.Escape, s.enc.End}), string(s.enc.End))
+	// Strip the actual opening and closing runes, even if an option
+	// changes the enclosure metadata returned by Enclosure.
+	openerWidth := utf8.RuneLen(s.enc.Start)
+	closerWidth := utf8.RuneLen(s.enc.End)
+	content := s.input[s.start+openerWidth : s.end-closerWidth]
+	if !enc.isEscapable() {
+		return content
+	}
+	if s.encCopy != nil {
+		return strings.ReplaceAll(content, string(enc.Escape)+string(enc.End), string(enc.End))
+	}
+	return strings.ReplaceAll(content, s.enc.escapeSequence, s.enc.endString)
 }
 
 func (s *subPart) String() string {
-	return string(s.ctx.runes[s.openPos : s.closePos+1])
+	return s.input[s.start:s.end]
 }
 
 func (s *subPart) IsWhitespaceOnly(cutset ...string) bool {
@@ -122,9 +140,20 @@ func (s *subPart) IsWhitespaceOnly(cutset ...string) bool {
 	if len(cutset) > 0 {
 		cuts = strings.Join(cutset, "")
 	}
-	return strings.Trim(string(s.ctx.runes[s.openPos:s.closePos+1]), cuts) == ""
+	return strings.Trim(s.String(), cuts) == ""
+}
+
+func (s *subPart) enclosure() *Enclosure {
+	if s.encCopy != nil {
+		return s.encCopy
+	}
+	return &s.enc.Enclosure
 }
 
 func (s *subPart) Enclosure() *Enclosure {
-	return &s.enc
+	if s.encCopy == nil {
+		copy := s.enc.clone()
+		s.encCopy = &copy
+	}
+	return s.encCopy
 }

@@ -1,7 +1,12 @@
+// Modifications copyright (c) 2026 SecuSolutions Ltd.
+
 package splitter
 
 import (
 	"fmt"
+	"strings"
+	"sync"
+	"unicode/utf8"
 )
 
 // Splitter is the actual splitter interface
@@ -24,12 +29,13 @@ type Splitter interface {
 func NewSplitter(separator rune, encs ...*Enclosure) (Splitter, error) {
 	result := &splitter{
 		separator:   separator,
-		enclosures:  make([]Enclosure, 0, len(encs)),
-		openers:     map[rune]Enclosure{},
-		closers:     map[rune]Enclosure{},
+		enclosures:  make([]*splitterEnclosure, 0, len(encs)),
+		openers:     make(map[rune]*splitterEnclosure, len(encs)),
+		closers:     make(map[rune]*splitterEnclosure, len(encs)),
 		defOptions:  make([]Option, 0),
 		seenOptions: map[Option]bool{},
 	}
+	result.registerSyntax(separator)
 	for i, enc := range encs {
 		if enc != nil {
 			if _, exists := result.openers[enc.Start]; exists {
@@ -38,10 +44,16 @@ func NewSplitter(separator rune, encs ...*Enclosure) (Splitter, error) {
 			if _, exists := result.closers[enc.End]; exists {
 				return nil, fmt.Errorf("existing end encloser ('%s' in Enclosure[%d])", string(enc.End), i+1)
 			}
-			cEnc := enc.clone()
+			cEnc := &splitterEnclosure{Enclosure: enc.clone()}
+			if enc.isEscapable() {
+				cEnc.escapeSequence = string(enc.Escape) + string(enc.End)
+				cEnc.endString = string(enc.End)
+			}
 			result.openers[enc.Start] = cEnc
 			result.closers[enc.End] = cEnc
-			result.enclosures = append(result.enclosures, *enc)
+			result.enclosures = append(result.enclosures, cEnc)
+			result.registerSyntax(enc.Start)
+			result.registerSyntax(enc.End)
 		}
 	}
 	return result, nil
@@ -58,15 +70,31 @@ func MustCreateSplitter(separator rune, encs ...*Enclosure) Splitter {
 
 type splitter struct {
 	separator   rune
-	enclosures  []Enclosure
-	openers     map[rune]Enclosure
-	closers     map[rune]Enclosure
+	enclosures  []*splitterEnclosure
+	openers     map[rune]*splitterEnclosure
+	closers     map[rune]*splitterEnclosure
 	defOptions  []Option
 	seenOptions map[Option]bool
+	asciiSyntax [utf8.RuneSelf]bool
+	nonASCII    bool
+}
+
+func (s *splitter) registerSyntax(r rune) {
+	if r >= 0 && r < utf8.RuneSelf {
+		s.asciiSyntax[r] = true
+	} else {
+		s.nonASCII = true
+	}
 }
 
 func (s *splitter) Split(str string, options ...Option) ([]string, error) {
-	return newSplitterContext(str, s, s.mergeOptions(options)).split()
+	ctx := splitterContexts.Get().(*splitterContext)
+	ctx.start(str, s, s.mergeOptions(options))
+	defer func() {
+		ctx.reset()
+		splitterContexts.Put(ctx)
+	}()
+	return ctx.split()
 }
 
 func (s *splitter) AddDefaultOptions(options ...Option) Splitter {
@@ -106,185 +134,276 @@ func (s *splitter) mergeOptions(addOpts []Option) []Option {
 	return result
 }
 
-type splitterContext struct {
-	splitter *splitter
-	options  []Option
-	runes    []rune
-	pos      int
-	rune     rune
-	len      int
-	lastAt   int
-	current  *subPart
-	stack    []*subPart
-	delims   []SubPart
-	captured []string
-	skipped  int
+type splitterEnclosure struct {
+	Enclosure
+	escapeSequence string
+	endString      string
 }
 
-func newSplitterContext(str string, splitter *splitter, options []Option) *splitterContext {
-	runes := []rune(str)
-	cp := 1
-	for _, r := range runes {
-		if r == splitter.separator {
-			cp++
+type openEnclosure struct {
+	enc      *splitterEnclosure
+	start    int
+	position int
+}
+
+type splitterContext struct {
+	splitter       *splitter
+	options        []Option
+	input          string
+	pos            int // byte offset used to slice input
+	position       int // rune offset exposed through options and errors
+	width          int
+	lastAt         int
+	lastPosition   int
+	totalRunes     int
+	current        openEnclosure
+	stack          []openEnclosure
+	delims         []SubPart
+	captured       []string
+	skipped        int
+	subSlab        [4]subPart
+	subIdx         int
+	retainSubParts bool
+}
+
+var splitterContexts = sync.Pool{New: func() any { return &splitterContext{} }}
+
+func (ctx *splitterContext) start(input string, s *splitter, options []Option) {
+	// Keep the same replacement behavior as converting the input to []rune.
+	if !utf8.ValidString(input) {
+		input = string([]rune(input))
+	}
+	ctx.input, ctx.splitter, ctx.options = input, s, options
+	for _, option := range options {
+		switch option.(type) {
+		case *stripQuotes, *unescapeQuotes, *trim:
+			// These built-in options only use parts during the call.
+		default:
+			ctx.totalRunes = utf8.RuneCountInString(input)
+			ctx.retainSubParts = true
+			return
 		}
 	}
-	return &splitterContext{
-		splitter: splitter,
-		options:  options,
-		runes:    runes,
-		lastAt:   0,
-		len:      len(runes),
-		current:  nil,
-		stack:    make([]*subPart, 0),
-		delims:   make([]SubPart, 0),
-		captured: make([]string, 0, cp),
+}
+
+func (ctx *splitterContext) reset() {
+	if ctx.retainSubParts {
+		ctx.delims = nil
+	}
+	for i := range ctx.captured {
+		ctx.captured[i] = ""
+	}
+	for i := range ctx.delims {
+		ctx.delims[i] = nil
+	}
+	for i := range ctx.stack {
+		ctx.stack[i] = openEnclosure{}
+	}
+	*ctx = splitterContext{
+		stack:    ctx.stack[:0],
+		delims:   ctx.delims[:0],
+		captured: ctx.captured[:0],
 	}
 }
 
 func (ctx *splitterContext) split() ([]string, error) {
-	ctx.pos = 0
-	for ; ctx.pos < ctx.len; ctx.pos++ {
-		ctx.rune = ctx.runes[ctx.pos]
-		if ctx.rune == ctx.splitter.separator {
-			if !ctx.inAny() {
-				if err := ctx.purge(ctx.pos, false); err != nil {
-					return nil, err
-				}
-			}
-		} else if isEnd, inQuote := ctx.isQuoteEnd(); isEnd {
-			ctx.pop(ctx.pos)
-		} else {
-			if !inQuote {
-				if isClose, skipClose := ctx.isClose(); isClose && !skipClose {
-					ctx.pop(ctx.pos)
-				} else if enc, isOpen := ctx.isOpener(); isOpen {
-					ctx.push(enc, ctx.pos)
-				} else if cEnc, ok := ctx.splitter.closers[ctx.rune]; ok && !skipClose {
-					return nil, newSplittingError(Unopened, ctx.pos, ctx.rune, &cEnc)
-				}
+	for ctx.pos < len(ctx.input) {
+		r := rune(ctx.input[ctx.pos])
+		ctx.width = 1
+		if r >= utf8.RuneSelf {
+			r, ctx.width = utf8.DecodeRuneInString(ctx.input[ctx.pos:])
+		}
+		if r < utf8.RuneSelf && ctx.splitter.asciiSyntax[r] || r >= utf8.RuneSelf && ctx.splitter.nonASCII {
+			if err := ctx.consume(r); err != nil {
+				return nil, err
 			}
 		}
+		ctx.pos += ctx.width
+		ctx.position++
 	}
-	if ctx.inAny() {
-		return nil, newSplittingError(Unclosed, ctx.current.openPos, ctx.current.enc.Start, &ctx.current.enc)
+	if enc := ctx.current.enc; enc != nil {
+		copy := enc.clone()
+		return nil, newSplittingError(Unclosed, ctx.current.position, enc.Start, &copy)
 	}
-	if err := ctx.purge(ctx.len, true); err != nil {
+	if err := ctx.purge(true); err != nil {
 		return nil, err
 	}
-	return ctx.captured, nil
+	// Split results can outlive the pooled scratch space.
+	return append(make([]string, 0, len(ctx.captured)), ctx.captured...), nil
 }
 
-func (ctx *splitterContext) isQuoteEnd() (isEnd bool, inQuote bool) {
-	if ctx.current != nil && ctx.current.enc.IsQuote {
-		inQuote = true
-		if ctx.current.enc.End == ctx.rune {
-			isEnd = true
-			if ctx.current.enc.isDoubleEscaping() {
-				if ctx.pos < ctx.len-1 && ctx.runes[ctx.pos+1] == ctx.rune {
-					isEnd = false
-					ctx.pos++
-				}
-			} else if ctx.current.enc.isEscapable() {
-				escaped := false
-				minPos := ctx.current.openPos
-				for i := ctx.pos - 1; i > minPos; i-- {
-					if ctx.runes[i] == ctx.current.enc.Escape {
-						escaped = !escaped
-					} else {
-						break
-					}
-				}
-				isEnd = !escaped
-			}
+func (ctx *splitterContext) consume(r rune) error {
+	if r == ctx.splitter.separator {
+		if ctx.current.enc == nil {
+			return ctx.purge(false)
 		}
+		return nil
 	}
-	return
+	if enc := ctx.current.enc; enc != nil && enc.IsQuote {
+		if r == enc.End && !ctx.quoteEscaped(enc) {
+			ctx.pop()
+		}
+		return nil
+	}
+	closer := ctx.splitter.closers[r]
+	skipClose := ctx.bracketEscaped(closer)
+	if enc := ctx.current.enc; enc != nil && r == enc.End && !skipClose {
+		ctx.pop()
+	} else if opener := ctx.splitter.openers[r]; opener != nil && !ctx.bracketEscaped(opener) {
+		ctx.push(opener)
+	} else if closer != nil && !skipClose {
+		copy := closer.clone()
+		return newSplittingError(Unopened, ctx.position, r, &copy)
+	}
+	return nil
 }
 
-func (ctx *splitterContext) purge(i int, isLast bool) (err error) {
-	if i >= ctx.lastAt {
-		ctx.purgeFixed(i)
-		capture := string(ctx.runes[ctx.lastAt:i])
-		addIt := true
-		cLen := len(ctx.captured)
-		for _, o := range ctx.options {
-			capture, addIt, err = o.Apply(capture, ctx.lastAt, ctx.len, cLen, ctx.skipped, isLast, ctx.delims...)
-			if !addIt || err != nil {
+func (ctx *splitterContext) quoteEscaped(enc *splitterEnclosure) bool {
+	if enc.isDoubleEscaping() {
+		if strings.HasPrefix(ctx.input[ctx.pos+ctx.width:], enc.endString) {
+			ctx.pos += ctx.width
+			ctx.position++
+			return true
+		}
+		return false
+	}
+	if !enc.isEscapable() {
+		return false
+	}
+	escaped := false
+	for end := ctx.pos; end > ctx.current.start; {
+		if enc.Escape < utf8.RuneSelf {
+			if rune(ctx.input[end-1]) != enc.Escape {
 				break
 			}
-		}
-		err = asSplittingError(err, ctx.lastAt)
-		if addIt {
-			ctx.captured = append(ctx.captured, capture)
+			end--
 		} else {
-			ctx.skipped++
+			r, width := utf8.DecodeLastRuneInString(ctx.input[:end])
+			if r != enc.Escape {
+				break
+			}
+			end -= width
 		}
-		ctx.lastAt = i + 1
-		ctx.delims = make([]SubPart, 0)
+		// The opener itself cannot escape the closer.
+		if end == ctx.current.start {
+			break
+		}
+		escaped = !escaped
 	}
-	return
+	return escaped
 }
 
-func (ctx *splitterContext) inAny() bool {
-	return ctx.current != nil
+func (ctx *splitterContext) bracketEscaped(enc *splitterEnclosure) bool {
+	if enc == nil || !enc.isBracketEscapable() || ctx.pos == 0 {
+		return false
+	}
+	if enc.Escape < utf8.RuneSelf {
+		return rune(ctx.input[ctx.pos-1]) == enc.Escape
+	}
+	r, _ := utf8.DecodeLastRuneInString(ctx.input[:ctx.pos])
+	return r == enc.Escape
 }
 
-func (ctx *splitterContext) isClose() (is bool, skip bool) {
-	skip = false
-	is = ctx.current != nil && ctx.current.enc.End == ctx.rune
-	if ctx.pos > 0 {
-		if enc, ok := ctx.splitter.closers[ctx.rune]; ok {
-			skip = enc.isBracketEscapable() && ctx.runes[ctx.pos-1] == enc.Escape
+func (ctx *splitterContext) purge(isLast bool) error {
+	capture := ctx.input[ctx.lastAt:ctx.pos]
+	if ctx.retainSubParts {
+		// A custom option may keep the original field as well as its sub-parts.
+		capture = strings.Clone(capture)
+	}
+	if len(ctx.options) != 0 {
+		ctx.addFixed(ctx.pos, ctx.position)
+	}
+	addIt := true
+	for _, option := range ctx.options {
+		var err error
+		capture, addIt, err = option.Apply(capture, ctx.lastPosition, ctx.totalRunes,
+			len(ctx.captured), ctx.skipped, isLast, ctx.delims...)
+		if err != nil {
+			return asSplittingError(err, ctx.lastPosition)
+		}
+		if !addIt {
+			break
 		}
 	}
-	return
+	if addIt {
+		if !ctx.retainSubParts {
+			capture = strings.Clone(capture)
+		}
+		ctx.captured = append(ctx.captured, capture)
+	} else {
+		ctx.skipped++
+	}
+	ctx.lastAt = ctx.pos + ctx.width
+	ctx.lastPosition = ctx.position + 1
+	if ctx.retainSubParts {
+		ctx.delims = nil
+	} else {
+		for i := range ctx.delims {
+			ctx.delims[i] = nil
+		}
+		ctx.delims = ctx.delims[:0]
+		ctx.subIdx = 0
+	}
+	return nil
 }
 
-func (ctx *splitterContext) isOpener() (Enclosure, bool) {
-	enc, is := ctx.splitter.openers[ctx.rune]
-	skip := is && ctx.pos > 0 && enc.isBracketEscapable() && ctx.runes[ctx.pos-1] == enc.Escape
-	is = is && !skip
-	return enc, is
-}
-
-func (ctx *splitterContext) push(enc Enclosure, pos int) {
-	if ctx.current != nil {
+func (ctx *splitterContext) push(enc *splitterEnclosure) {
+	if ctx.current.enc != nil {
 		ctx.stack = append(ctx.stack, ctx.current)
 	}
-	ctx.current = &subPart{
-		openPos: pos,
-		enc:     enc,
-		ctx:     ctx,
-	}
-	if len(ctx.stack) == 0 {
-		ctx.purgeFixed(pos)
-		ctx.delims = append(ctx.delims, ctx.current)
-	}
+	ctx.current = openEnclosure{enc: enc, start: ctx.pos, position: ctx.position}
 }
 
-func (ctx *splitterContext) purgeFixed(pos int) {
-	last := ctx.lastAt
-	if len(ctx.delims) > 0 {
-		last = ctx.delims[len(ctx.delims)-1].EndPos() + 1
+func (ctx *splitterContext) pop() {
+	if n := len(ctx.stack); n != 0 {
+		ctx.current = ctx.stack[n-1]
+		ctx.stack[n-1] = openEnclosure{}
+		ctx.stack = ctx.stack[:n-1]
+		return
 	}
-	if last < pos {
-		ctx.delims = append(ctx.delims, &subPart{
-			enc:      Enclosure{},
-			openPos:  last,
-			closePos: pos - 1,
-			ctx:      ctx,
+	if len(ctx.options) != 0 {
+		ctx.addFixed(ctx.current.start, ctx.current.position)
+		ctx.addPart(subPart{
+			enc:      ctx.current.enc,
+			input:    ctx.input,
+			start:    ctx.current.start,
+			end:      ctx.pos + ctx.width,
+			openPos:  ctx.current.position,
+			closePos: ctx.position,
+		})
+	}
+	ctx.current = openEnclosure{}
+}
+
+var fixedEnclosure = &splitterEnclosure{}
+
+func (ctx *splitterContext) addFixed(end, position int) {
+	start, startPosition := ctx.lastAt, ctx.lastPosition
+	if n := len(ctx.delims); n != 0 {
+		last := ctx.delims[n-1].(*subPart)
+		start, startPosition = last.end, last.closePos+1
+	}
+	if start < end {
+		ctx.addPart(subPart{
+			enc:      fixedEnclosure,
+			input:    ctx.input,
+			start:    start,
+			end:      end,
+			openPos:  startPosition,
+			closePos: position - 1,
 			fixed:    true,
 		})
 	}
 }
 
-func (ctx *splitterContext) pop(pos int) {
-	ctx.current.closePos = pos
-	if l := len(ctx.stack); l > 0 {
-		ctx.current = ctx.stack[l-1]
-		ctx.stack = ctx.stack[0 : l-1]
-	} else {
-		ctx.current = nil
+func (ctx *splitterContext) addPart(part subPart) {
+	if !ctx.retainSubParts && ctx.subIdx < len(ctx.subSlab) {
+		slot := &ctx.subSlab[ctx.subIdx]
+		*slot = part
+		ctx.subIdx++
+		ctx.delims = append(ctx.delims, slot)
+		return
 	}
+	owned := part
+	ctx.delims = append(ctx.delims, &owned)
 }
