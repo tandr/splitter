@@ -61,3 +61,53 @@ func BenchmarkSplit_Unicode(b *testing.B) {
 		_, _ = s.Split(line)
 	}
 }
+
+func BenchmarkSplitResultReuse(b *testing.B) {
+	pipeline := MustCreateSplitter(',', DoubleQuotesBackSlashEscaped, SingleQuotesBackSlashEscaped,
+		SingleInvertedQuotesBackSlashEscaped)
+	pipeline.AddDefaultOptions(UnescapeQuotes, TrimSpaces)
+
+	ascii := MustCreateSplitter(',')
+	ascii.AddDefaultOptions(TrimSpaces)
+
+	cases := []struct {
+		name  string
+		split Splitter
+		lines []string
+	}{
+		{"Pipeline", pipeline, benchLines},
+		{"PlainASCII", ascii, []string{"field1,field2,field3,field4,field5,field6"}},
+	}
+	for _, c := range cases {
+		b.Run(c.name, func(b *testing.B) {
+			benchmarkSplitResultReuse(b, c.split, c.lines)
+		})
+	}
+}
+
+func benchmarkSplitResultReuse(b *testing.B, s Splitter, lines []string) {
+	b.Run("Split", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			for _, line := range lines {
+				if _, err := s.Split(line); err != nil {
+					b.Fatal(err)
+				}
+			}
+		}
+	})
+
+	b.Run("SplitInto", func(b *testing.B) {
+		var fields []string
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			for _, line := range lines {
+				var err error
+				fields, err = s.SplitInto(fields[:0], line)
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+		}
+	})
+}

@@ -50,6 +50,27 @@ into consideration
 
 While splitting, any enclosures specified are checked for balancing!
 
+## Reuse a result slice
+
+`SplitInto` appends fields to an existing slice. Pass `fields[:0]` to reuse its capacity for the next input.
+
+```go
+spl := splitter.MustCreateSplitter(',', splitter.DoubleQuotes)
+fields := make([]string, 0, 8)
+for _, line := range lines {
+    next, err := spl.SplitInto(fields[:0], line, splitter.TrimSpaces)
+    if err != nil {
+        return err
+    }
+    fields = next
+    process(fields)
+}
+```
+
+Returned fields may share the input string's bytes. If the input aliases a mutable buffer, keep the buffer unchanged while any returned field is in use.
+
+On error, `SplitInto` returns a nil slice and a `SplittingError`. It preserves the existing entries in the destination and may overwrite entries in its spare capacity.
+
 ## Installation
 To install Splitter, use go get:
 

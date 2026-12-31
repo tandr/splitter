@@ -134,6 +134,59 @@ func TestSplitter_Split(t *testing.T) {
 	}
 }
 
+func TestSplitter_SplitInto(t *testing.T) {
+	s := MustCreateSplitter(',', DoubleQuotes)
+	dst := make([]string, 1, 3)
+	dst[0] = "prefix"
+
+	got, err := s.SplitInto(dst, `, first ,"second,third"`, IgnoreEmptyFirst, TrimSpaces)
+	require.NoError(t, err)
+	require.Equal(t, []string{"prefix", "first", `"second,third"`}, got)
+	require.Same(t, &dst[0], &got[0])
+
+	other, err := s.Split("ordinary,split")
+	require.NoError(t, err)
+	require.Equal(t, []string{"ordinary", "split"}, other)
+	require.Equal(t, []string{"prefix", "first", `"second,third"`}, got)
+
+	saved := got[2]
+	reused, err := s.SplitInto(got[:0], "new,fields,here")
+	require.NoError(t, err)
+	require.Equal(t, []string{"new", "fields", "here"}, reused)
+	require.Same(t, &got[0], &reused[0])
+	require.Equal(t, `"second,third"`, saved)
+
+	got, err = s.SplitInto(nil, " plain ,fields ", TrimSpaces)
+	require.NoError(t, err)
+	require.Equal(t, []string{"plain", "fields"}, got)
+}
+
+func TestSplitter_SplitIntoError(t *testing.T) {
+	s := MustCreateSplitter(',', DoubleQuotes)
+	dst := make([]string, 1, 3)
+	dst[0] = "prefix"
+
+	got, err := s.SplitInto(dst, `first,"unclosed`)
+	require.Nil(t, got)
+	var splitErr SplittingError
+	require.ErrorAs(t, err, &splitErr)
+	require.Equal(t, Unclosed, splitErr.Type())
+	require.Equal(t, 6, splitErr.Position())
+	require.Equal(t, []string{"prefix"}, dst)
+
+	// A failed split can write into spare capacity. A later Split must leave it alone.
+	require.Equal(t, "first", dst[:2][1])
+	_, err = s.Split("another,split")
+	require.NoError(t, err)
+	require.Equal(t, []string{"prefix", "first"}, dst[:2])
+
+	got, err = s.SplitInto(dst[:0], "new,,tail", NoEmpties)
+	require.Nil(t, got)
+	require.ErrorAs(t, err, &splitErr)
+	require.Equal(t, OptionFail, splitErr.Type())
+	require.Equal(t, 4, splitErr.Position())
+}
+
 func TestSplitter_Split_DoubleEscapes(t *testing.T) {
 	s, err := NewSplitter(',', DoubleQuotesDoubleEscaped)
 	require.NoError(t, err)

@@ -15,6 +15,13 @@ type Splitter interface {
 	//
 	// If an error is returned, it will always be of type splittingError
 	Split(s string, options ...Option) ([]string, error)
+	// SplitInto appends the split fields to dst, growing it if needed.
+	// Pass dst[:0] to reuse its capacity for a new result.
+	// Options count only fields from input, excluding any existing entries in dst.
+	// Returned fields may share the bytes of input, which must remain immutable.
+	// On error it returns nil and a SplittingError. The existing entries in dst
+	// are preserved, but unused capacity may have been overwritten.
+	SplitInto(dst []string, input string, options ...Option) ([]string, error)
 	// AddDefaultOptions adds default options for the splitter (other options can also be added when using Split)
 	AddDefaultOptions(options ...Option) Splitter
 }
@@ -88,13 +95,28 @@ func (s *splitter) registerSyntax(r rune) {
 }
 
 func (s *splitter) Split(str string, options ...Option) ([]string, error) {
+	ctx := s.splitContext(str, options)
+	defer ctx.release()
+	if err := ctx.split(&ctx.captured, true); err != nil {
+		return nil, err
+	}
+	// Split results can outlive the pooled scratch space.
+	return append(make([]string, 0, len(ctx.captured)), ctx.captured...), nil
+}
+
+func (s *splitter) SplitInto(dst []string, input string, options ...Option) ([]string, error) {
+	ctx := s.splitContext(input, options)
+	defer ctx.release()
+	if err := ctx.split(&dst, false); err != nil {
+		return nil, err
+	}
+	return dst, nil
+}
+
+func (s *splitter) splitContext(input string, options []Option) *splitterContext {
 	ctx := splitterContexts.Get().(*splitterContext)
-	ctx.start(str, s, s.mergeOptions(options))
-	defer func() {
-		ctx.reset()
-		splitterContexts.Put(ctx)
-	}()
-	return ctx.split()
+	ctx.start(input, s, s.mergeOptions(options))
+	return ctx
 }
 
 func (s *splitter) AddDefaultOptions(options ...Option) Splitter {
@@ -186,7 +208,7 @@ func (ctx *splitterContext) start(input string, s *splitter, options []Option) {
 	}
 }
 
-func (ctx *splitterContext) reset() {
+func (ctx *splitterContext) release() {
 	if ctx.retainSubParts {
 		ctx.delims = nil
 	}
@@ -204,9 +226,17 @@ func (ctx *splitterContext) reset() {
 		delims:   ctx.delims[:0],
 		captured: ctx.captured[:0],
 	}
+	splitterContexts.Put(ctx)
 }
 
-func (ctx *splitterContext) split() ([]string, error) {
+type splitOutput struct {
+	fields      *[]string
+	prefixLen   int
+	cloneFields bool
+}
+
+func (ctx *splitterContext) split(dst *[]string, cloneFields bool) error {
+	output := splitOutput{fields: dst, prefixLen: len(*dst), cloneFields: cloneFields}
 	for ctx.pos < len(ctx.input) {
 		r := rune(ctx.input[ctx.pos])
 		ctx.width = 1
@@ -214,8 +244,8 @@ func (ctx *splitterContext) split() ([]string, error) {
 			r, ctx.width = utf8.DecodeRuneInString(ctx.input[ctx.pos:])
 		}
 		if r < utf8.RuneSelf && ctx.splitter.asciiSyntax[r] || r >= utf8.RuneSelf && ctx.splitter.nonASCII {
-			if err := ctx.consume(r); err != nil {
-				return nil, err
+			if err := ctx.consume(r, &output); err != nil {
+				return err
 			}
 		}
 		ctx.pos += ctx.width
@@ -223,19 +253,15 @@ func (ctx *splitterContext) split() ([]string, error) {
 	}
 	if enc := ctx.current.enc; enc != nil {
 		copy := enc.clone()
-		return nil, newSplittingError(Unclosed, ctx.current.position, enc.Start, &copy)
+		return newSplittingError(Unclosed, ctx.current.position, enc.Start, &copy)
 	}
-	if err := ctx.purge(true); err != nil {
-		return nil, err
-	}
-	// Split results can outlive the pooled scratch space.
-	return append(make([]string, 0, len(ctx.captured)), ctx.captured...), nil
+	return ctx.purge(&output, true)
 }
 
-func (ctx *splitterContext) consume(r rune) error {
+func (ctx *splitterContext) consume(r rune, output *splitOutput) error {
 	if r == ctx.splitter.separator {
 		if ctx.current.enc == nil {
-			return ctx.purge(false)
+			return ctx.purge(output, false)
 		}
 		return nil
 	}
@@ -304,7 +330,7 @@ func (ctx *splitterContext) bracketEscaped(enc *splitterEnclosure) bool {
 	return r == enc.Escape
 }
 
-func (ctx *splitterContext) purge(isLast bool) error {
+func (ctx *splitterContext) purge(output *splitOutput, isLast bool) error {
 	capture := ctx.input[ctx.lastAt:ctx.pos]
 	if ctx.retainSubParts {
 		// A custom option may keep the original field as well as its sub-parts.
@@ -317,7 +343,7 @@ func (ctx *splitterContext) purge(isLast bool) error {
 	for _, option := range ctx.options {
 		var err error
 		capture, addIt, err = option.Apply(capture, ctx.lastPosition, ctx.totalRunes,
-			len(ctx.captured), ctx.skipped, isLast, ctx.delims...)
+			len(*output.fields)-output.prefixLen, ctx.skipped, isLast, ctx.delims...)
 		if err != nil {
 			return asSplittingError(err, ctx.lastPosition)
 		}
@@ -326,10 +352,10 @@ func (ctx *splitterContext) purge(isLast bool) error {
 		}
 	}
 	if addIt {
-		if !ctx.retainSubParts {
+		if output.cloneFields && !ctx.retainSubParts {
 			capture = strings.Clone(capture)
 		}
-		ctx.captured = append(ctx.captured, capture)
+		*output.fields = append(*output.fields, capture)
 	} else {
 		ctx.skipped++
 	}
